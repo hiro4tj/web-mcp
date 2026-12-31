@@ -179,6 +179,32 @@ TOOLS = [
         },
     },
     {
+        "name": "recorder_media_info",
+        "description": "Get HDD/media capacity info from the Sony BDZ recorder (X_GetMediaInfo). destination defaults to HDD.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"destination": {"type": "string"}},
+        },
+    },
+    {
+        "name": "recorder_remote_key",
+        "description": "Send one remote-control key to the Sony BDZ recorder (X_InputRemoteKey). key is the recorder's RemoteKey string.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"key": {"type": "string"}},
+            "required": ["key"],
+        },
+    },
+    {
+        "name": "recorder_power",
+        "description": "Power control for the Sony BDZ recorder (X_PowerControl). operation is the recorder's Operation string.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"operation": {"type": "string"}},
+            "required": ["operation"],
+        },
+    },
+    {
         "name": "recorder_delete",
         "description": "Delete one recording reservation by RecordScheduleID.",
         "inputSchema": {
@@ -266,22 +292,26 @@ def fetch_page(url, max_chars):
 XSRS_TYPE = "urn:schemas-xsrs-org:service:X_ScheduledRecording:2"
 
 
-def recorder_soap(action, inner):
+PVR_TYPE = "urn:schemas-s-bras-org:service:X_PvrControl:1"
+
+
+def recorder_soap(action, inner, service_type=None, control_path="/XSRS"):
+    service_type = service_type or XSRS_TYPE
     if not RECORDER_HOST:
         raise RuntimeError("RECORDER_HOST is not set in .env")
     body = (
         '<?xml version="1.0" encoding="utf-8"?>'
         '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
         's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
-        f'<s:Body><u:{action} xmlns:u="{XSRS_TYPE}">{inner}</u:{action}></s:Body>'
+        f'<s:Body><u:{action} xmlns:u="{service_type}">{inner}</u:{action}></s:Body>'
         "</s:Envelope>"
     ).encode("utf-8")
     req = urllib.request.Request(
-        f"http://{RECORDER_HOST}:64220/XSRS",
+        f"http://{RECORDER_HOST}:64220{control_path}",
         data=body,
         headers={
             "Content-Type": 'text/xml; charset="utf-8"',
-            "SOAPACTION": f'"{XSRS_TYPE}#{action}"',
+            "SOAPACTION": f'"{service_type}#{action}"',
             "X-AV-Client-Info": 'av=5.0; mn="web-mcp (JS55)";',
         },
     )
@@ -491,7 +521,7 @@ def handle_rpc(msg):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "web-mcp", "version": "1.7.0"},
+                "serverInfo": {"name": "web-mcp", "version": "1.8.0"},
             },
         )
     if method == "ping":
@@ -516,6 +546,24 @@ def handle_rpc(msg):
                 out = recorder_epg_archive()
             elif name == "recorder_epg_list":
                 out = recorder_epg_list(args)
+            elif name == "recorder_media_info":
+                out = recorder_soap(
+                    "X_GetMediaInfo",
+                    f"<recordDestinationID>{xml_escape(args.get('destination') or 'HDD')}</recordDestinationID>",
+                    PVR_TYPE, "/X_PvrControl",
+                )
+            elif name == "recorder_remote_key":
+                out = recorder_soap(
+                    "X_InputRemoteKey",
+                    f"<RemoteKey>{xml_escape(args['key'])}</RemoteKey>",
+                    PVR_TYPE, "/X_PvrControl",
+                )
+            elif name == "recorder_power":
+                out = recorder_soap(
+                    "X_PowerControl",
+                    f"<Operation>{xml_escape(args['operation'])}</Operation>",
+                    PVR_TYPE, "/X_PvrControl",
+                )
             elif name == "recorder_delete":
                 out = recorder_soap(
                     "X_DeleteRecordSchedule",
