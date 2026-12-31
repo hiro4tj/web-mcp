@@ -37,8 +37,7 @@ import urllib.parse
 import urllib.request
 import zlib
 import struct
-import datetime
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -360,12 +359,12 @@ def recorder_epg_search(args):
                 title = buf[epos + 56:epos + 56 + title_len].decode("utf-8", "replace")
                 title = "".join(c for c in title if not (0xE000 <= ord(c) <= 0xF8FF))
                 if keyword in title:
-                    jst = datetime.timezone(datetime.timedelta(hours=9))
+                    jst = timezone(timedelta(hours=9))
                     results.append({
                         "title": title, "station": station,
                         "service_id": service_id, "event_id": event_id,
                         "broadcasting_type": bt,
-                        "start": datetime.datetime.fromtimestamp(start - 32400, jst).isoformat(),
+                        "start": datetime.fromtimestamp(start - 32400, jst).isoformat(),
                         "duration": end - start,
                     })
                 epos += event_len
@@ -390,7 +389,7 @@ def handle_rpc(msg):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "web-mcp", "version": "1.4.0"},
+                "serverInfo": {"name": "web-mcp", "version": "1.4.1"},
             },
         )
     if method == "ping":
