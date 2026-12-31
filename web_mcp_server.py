@@ -374,11 +374,16 @@ def epg_programs(bt):
                 if event_len <= 0:
                     break
                 start, end = struct.unpack(">II", buf[epos + 16:epos + 24])
-                title_len = struct.unpack(">H", buf[epos + 44:epos + 46])[0]
-                title = buf[epos + 56:epos + 56 + title_len].decode("utf-8", "replace")
-                title = "".join(c for c in title if not (0xE000 <= ord(c) <= 0xF8FF))
+                title_len, desc_len, title_field, desc_end, ext_len = struct.unpack(
+                    ">HHHHH", buf[epos + 44:epos + 54])
+                def _txt(off, ln):
+                    t = buf[epos + 56 + off:epos + 56 + off + ln].decode("utf-8", "replace")
+                    return "".join(c for c in t if not (0xE000 <= ord(c) <= 0xF8FF))
                 yield {
-                    "title": title, "station": station,
+                    "title": _txt(0, title_len),
+                    "description": _txt(title_field, desc_len),
+                    "extended": _txt(desc_end, ext_len),
+                    "station": station,
                     "service_id": service_id, "event_id": event_id,
                     "broadcasting_type": bt,
                     "start": datetime.fromtimestamp(start - 32400, jst).isoformat(),
@@ -407,9 +412,14 @@ def epg_db():
         "CREATE TABLE IF NOT EXISTS programs ("
         "broadcasting_type INTEGER, service_id INTEGER, event_id INTEGER,"
         "station TEXT, title TEXT, start TEXT, duration INTEGER,"
+        "description TEXT, extended TEXT,"
         "PRIMARY KEY (broadcasting_type, service_id, start, event_id))"
     )
     con.execute("CREATE INDEX IF NOT EXISTS idx_start ON programs(start)")
+    cols = [r[1] for r in con.execute("PRAGMA table_info(programs)")]
+    for c in ("description", "extended"):
+        if c not in cols:
+            con.execute(f"ALTER TABLE programs ADD COLUMN {c} TEXT")
     return con
 
 
@@ -418,10 +428,11 @@ def recorder_epg_archive():
     counts = {}
     for bt in (2, 3, 4):
         rows = [(p["broadcasting_type"], p["service_id"], p["event_id"],
-                 p["station"], p["title"], p["start"], p["duration"])
+                 p["station"], p["title"], p["start"], p["duration"],
+                 p.get("description", ""), p.get("extended", ""))
                 for p in epg_programs(bt)]
         con.executemany(
-            "INSERT OR REPLACE INTO programs VALUES (?,?,?,?,?,?,?)", rows)
+            "INSERT OR REPLACE INTO programs VALUES (?,?,?,?,?,?,?,?,?)", rows)
         counts[str(bt)] = len(rows)
     cutoff = (datetime.now(timezone(timedelta(hours=9)))
               - timedelta(days=400)).isoformat()
@@ -452,14 +463,14 @@ def recorder_epg_list(args):
         params.append("%" + str(args["keyword"]) + "%")
     limit = min(int(args.get("limit") or 200), 1000)
     sql = ("SELECT broadcasting_type, service_id, event_id, station, title,"
-           " start, duration FROM programs")
+           " start, duration, description, extended FROM programs")
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY start, station LIMIT ?"
     rows = con.execute(sql, params + [limit]).fetchall()
     con.close()
     keys = ("broadcasting_type", "service_id", "event_id", "station",
-            "title", "start", "duration")
+            "title", "start", "duration", "description", "extended")
     return {"count": len(rows), "programs": [dict(zip(keys, r)) for r in rows]}
 
 
@@ -480,7 +491,7 @@ def handle_rpc(msg):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "web-mcp", "version": "1.5.0"},
+                "serverInfo": {"name": "web-mcp", "version": "1.7.0"},
             },
         )
     if method == "ping":
