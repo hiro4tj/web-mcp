@@ -93,7 +93,7 @@ Video & TV SideView終了後の代替として作りました。
 - シリーズ予約（番組名で繰り返し自動録画）は `scheduledConditionID = S001`。
   ただし event_id なしで作ると単発予約（`1`）に落ちます。
   EPGから取得した event_id を付けて初めてシリーズ予約になります。
-- 録画モードLSRは `desiredQualityMode = 240`。
+- 録画モードと `desiredQualityMode` の対応（2026-12-31に実機で確認）: DR=100, XR=210, XSR=220, SR=230, LSR=240, LR=250, ER=260, EER=270。
 - 「上書きしない／自動削除なし」に当たる専用項目はAPIに出てきません。
   通常予約は `mediaRemainAlertID = 0`、おまかせ予約は `s01` で、
   通常予約として作ればレコーダー画面上も「上書きしない・自動削除なし」になります
