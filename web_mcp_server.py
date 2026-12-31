@@ -11,6 +11,7 @@ Tools:
   - recorder_list(): list recording reservations on the Sony BDZ recorder.
   - recorder_reserve(...): create one reservation on the recorder.
   - recorder_delete(id): delete one reservation by RecordScheduleID.
+  - recorder_epg_search(keyword, broadcasting_type): search the recorder EPG.
 
 Every request (including rejected ones) is written as one JSON line
 to an append-only access log for audit purposes: timestamp, client
@@ -34,6 +35,9 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
+import struct
+import datetime
 from datetime import datetime
 from html import unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -141,6 +145,18 @@ TOOLS = [
                 "condition": {"type": "string", "description": "scheduledConditionID, default 1 (single); S001=series"},
             },
             "required": ["title", "start", "duration", "service_id", "broadcasting_type"],
+        },
+    },
+    {
+        "name": "recorder_epg_search",
+        "description": "Search the Sony BDZ recorder programme guide (EPG) by title keyword. Returns service_id/event_id/start/duration usable with recorder_reserve.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string"},
+                "broadcasting_type": {"type": "integer", "description": "2=terrestrial, 3=BS, 4=CS"},
+            },
+            "required": ["keyword", "broadcasting_type"],
         },
     },
     {
@@ -301,6 +317,62 @@ def recorder_reserve(args):
     )
 
 
+EPG_FILES = {2: "EPG_TRDEPG_FILE.dat", 3: "EPG_BSEPG_FILE.dat", 4: "EPG_CSEPG_FILE.dat"}
+
+
+def recorder_epg_search(args):
+    if not RECORDER_HOST:
+        raise RuntimeError("RECORDER_HOST is not set in .env")
+    bt = int(args["broadcasting_type"])
+    if bt not in EPG_FILES:
+        raise RuntimeError("broadcasting_type must be 2, 3 or 4")
+    req = urllib.request.Request(
+        f"http://{RECORDER_HOST}:60151//{EPG_FILES[bt]}",
+        headers={"X-AV-Client-Info": 'av=5.0; mn="web-mcp (JS55)";'},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        raw = bytes(b ^ 0x9D for b in r.read(8 * 1024 * 1024))
+    keyword = str(args["keyword"])
+    results = []
+    while raw:
+        d = zlib.decompressobj()
+        try:
+            buf = d.decompress(raw)
+        except zlib.error:
+            break
+        raw = d.unused_data
+        if len(buf) < 156 or buf[:4] != b"@SRV":
+            continue
+        service_id = struct.unpack(">H", buf[8:10])[0]
+        name_len = struct.unpack(">H", buf[26:28])[0]
+        station = buf[28:28 + name_len].split(b"\x00")[0].decode("utf-8", "replace")
+        pos = 156
+        while pos + 16 <= len(buf) and buf[pos:pos + 4] == b"@DAY":
+            block_len = struct.unpack(">I", buf[pos + 8:pos + 12])[0]
+            epos = pos + 16
+            while epos + 56 <= pos + block_len and buf[epos:epos + 4] == b"@EVT":
+                event_id = struct.unpack(">H", buf[epos + 6:epos + 8])[0]
+                event_len = struct.unpack(">H", buf[epos + 8:epos + 10])[0]
+                if event_len <= 0:
+                    break
+                start, end = struct.unpack(">II", buf[epos + 16:epos + 24])
+                title_len = struct.unpack(">H", buf[epos + 44:epos + 46])[0]
+                title = buf[epos + 56:epos + 56 + title_len].decode("utf-8", "replace")
+                title = "".join(c for c in title if not (0xE000 <= ord(c) <= 0xF8FF))
+                if keyword in title:
+                    jst = datetime.timezone(datetime.timedelta(hours=9))
+                    results.append({
+                        "title": title, "station": station,
+                        "service_id": service_id, "event_id": event_id,
+                        "broadcasting_type": bt,
+                        "start": datetime.datetime.fromtimestamp(start - 32400, jst).isoformat(),
+                        "duration": end - start,
+                    })
+                epos += event_len
+            pos += block_len if block_len > 0 else len(buf)
+    return {"count": len(results), "programs": results[:50]}
+
+
 def rpc_result(mid, result):
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
@@ -318,7 +390,7 @@ def handle_rpc(msg):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "web-mcp", "version": "1.3.0"},
+                "serverInfo": {"name": "web-mcp", "version": "1.4.0"},
             },
         )
     if method == "ping":
@@ -337,6 +409,8 @@ def handle_rpc(msg):
                 out = recorder_list()
             elif name == "recorder_reserve":
                 out = recorder_reserve(args)
+            elif name == "recorder_epg_search":
+                out = recorder_epg_search(args)
             elif name == "recorder_delete":
                 out = recorder_soap(
                     "X_DeleteRecordSchedule",
