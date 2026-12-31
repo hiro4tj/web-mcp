@@ -74,4 +74,4 @@ systemctl --no-pager --lines=5 status web-mcp.service || true
 echo "--- ヘルスチェック (Tailscale起動中のみ応答します) ---"
 curl -s --max-time 5 "http://$TS_HOST:$TS_PORT/health" || echo "(まだ応答なし。Tailscaleが上がっているか確認してください。サービスは自動で再試行します)"
 echo
-echo "完了。Claudeに「入れたよ」と伝えてください。"
+echo "完了。ごまに「入れたよ」と伝えてください。"

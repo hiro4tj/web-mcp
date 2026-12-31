@@ -8,6 +8,9 @@ from inside the owner's tailnet. It never listens on LAN/public addresses.
 Tools:
   - fetch_url(url, max_chars): fetch a page and return its text.
   - amazon_search(keywords, max_chars): fetch an Amazon.co.jp search page.
+  - recorder_list(): list recording reservations on the Sony BDZ recorder.
+  - recorder_reserve(...): create one reservation on the recorder.
+  - recorder_delete(id): delete one reservation by RecordScheduleID.
 
 Every request (including rejected ones) is written as one JSON line
 to an append-only access log for audit purposes: timestamp, client
@@ -21,6 +24,7 @@ Environment:
   WEB_MCP_HOST (default 127.0.0.1; set to the host's Tailscale IP)
   WEB_MCP_PORT (default 8765)
   WEB_MCP_ACCESS_LOG (default ./access.log, relative to the working dir)
+  RECORDER_HOST (Sony BDZ recorder LAN address; recorder tools disabled if unset)
 """
 
 import json
@@ -62,6 +66,7 @@ load_dotenv()
 HOST = os.environ.get("WEB_MCP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("WEB_MCP_PORT", "8765"))
 ACCESS_LOG = os.environ.get("WEB_MCP_ACCESS_LOG", "access.log")
+RECORDER_HOST = os.environ.get("RECORDER_HOST", "")
 DEFAULT_MAX_CHARS = 20000
 FETCH_TIMEOUT = 30
 MAX_BYTES = 2_000_000
@@ -108,6 +113,43 @@ TOOLS = [
                 },
             },
             "required": ["keywords"],
+        },
+    },
+    {
+        "name": "recorder_list",
+        "description": "List recording reservations on the Sony BDZ recorder (LAN).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "recorder_reserve",
+        "description": (
+            "Create one recording reservation on the Sony BDZ recorder. "
+            "start is ISO8601 with +09:00, duration in seconds, service_id "
+            "and event_id are ARIB ids as integers (event_id optional; "
+            "without it the reservation is time-based)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "start": {"type": "string"},
+                "duration": {"type": "integer"},
+                "service_id": {"type": "integer"},
+                "broadcasting_type": {"type": "integer", "description": "2=terrestrial, 3=BS, 4=CS"},
+                "event_id": {"type": "integer"},
+                "quality": {"type": "integer", "description": "desiredQualityMode, default 240 (LSR)"},
+                "condition": {"type": "string", "description": "scheduledConditionID, default 1 (single); S001=series"},
+            },
+            "required": ["title", "start", "duration", "service_id", "broadcasting_type"],
+        },
+    },
+    {
+        "name": "recorder_delete",
+        "description": "Delete one recording reservation by RecordScheduleID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
         },
     },
 ]
@@ -186,6 +228,79 @@ def fetch_page(url, max_chars):
     return {"status": status, "url": final_url, "text": text[:max_chars]}
 
 
+XSRS_TYPE = "urn:schemas-xsrs-org:service:X_ScheduledRecording:2"
+
+
+def recorder_soap(action, inner):
+    if not RECORDER_HOST:
+        raise RuntimeError("RECORDER_HOST is not set in .env")
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        f'<s:Body><u:{action} xmlns:u="{XSRS_TYPE}">{inner}</u:{action}></s:Body>'
+        "</s:Envelope>"
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://{RECORDER_HOST}:64220/XSRS",
+        data=body,
+        headers={
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPACTION": f'"{XSRS_TYPE}#{action}"',
+            "X-AV-Client-Info": 'av=5.0; mn="web-mcp (JS55)";',
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as r:
+            return {"status": r.status, "text": r.read(MAX_BYTES).decode("utf-8", "replace")}
+    except urllib.error.HTTPError as e:
+        return {"status": e.code, "text": e.read(MAX_BYTES).decode("utf-8", "replace")}
+
+
+def xml_escape(t):
+    return (
+        str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def recorder_list():
+    inner = (
+        "<SearchCriteria></SearchCriteria><Filter>*</Filter>"
+        "<StartingIndex>0</StartingIndex><RequestedCount>200</RequestedCount>"
+        "<SortCriteria>+scheduledStartDateTime</SortCriteria>"
+    )
+    return recorder_soap("X_GetRecordScheduleList", inner)
+
+
+def recorder_reserve(args):
+    sid = int(args["service_id"])
+    matching = ""
+    if args.get("event_id") is not None:
+        matching = (
+            '<desiredMatchingID type="SI_PROGRAMID">'
+            f",,0x{sid:x},0x{int(args['event_id']):x}</desiredMatchingID>"
+        )
+    elements = (
+        '<xsrs xmlns="urn:schemas-xsrs-org:metadata-1-0/x_srs/"><item id="">'
+        f"<title>{xml_escape(args['title'])}</title>"
+        f"<scheduledStartDateTime>{xml_escape(args['start'])}</scheduledStartDateTime>"
+        f"<scheduledDuration>{int(args['duration'])}</scheduledDuration>"
+        f"<scheduledConditionID>{xml_escape(args.get('condition') or 'S001')}</scheduledConditionID>"
+        f'<scheduledChannelID broadcastingType="{int(args["broadcasting_type"])}" '
+        f'channelType="2">0x{sid:04x}</scheduledChannelID>'
+        f"{matching}"
+        f"<desiredQualityMode>{int(args.get('quality') or 240)}</desiredQualityMode>"
+        "<priorityFlag>0</priorityFlag>"
+        "<recordDestinationID>HDD</recordDestinationID>"
+        '<portableRecordFile target="preselect" transferPath="none"></portableRecordFile>'
+        "</item></xsrs>"
+    )
+    return recorder_soap(
+        "X_CreateRecordSchedule", f"<Elements>{xml_escape(elements)}</Elements>"
+    )
+
+
 def rpc_result(mid, result):
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
@@ -203,7 +318,7 @@ def handle_rpc(msg):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "web-mcp", "version": "1.2.0"},
+                "serverInfo": {"name": "web-mcp", "version": "1.3.0"},
             },
         )
     if method == "ping":
@@ -218,6 +333,15 @@ def handle_rpc(msg):
             max_chars = int(args.get("max_chars") or DEFAULT_MAX_CHARS)
             if name == "fetch_url":
                 out = fetch_page(args["url"], max_chars)
+            elif name == "recorder_list":
+                out = recorder_list()
+            elif name == "recorder_reserve":
+                out = recorder_reserve(args)
+            elif name == "recorder_delete":
+                out = recorder_soap(
+                    "X_DeleteRecordSchedule",
+                    f"<RecordScheduleID>{xml_escape(args['id'])}</RecordScheduleID>",
+                )
             elif name == "amazon_search":
                 url = "https://www.amazon.co.jp/s?k=" + urllib.parse.quote_plus(
                     args["keywords"]
