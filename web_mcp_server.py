@@ -187,6 +187,20 @@ TOOLS = [
             "required": ["id"],
         },
     },
+    {
+        "name": "recorder_soap_call",
+        "description": "Call an arbitrary UPnP SOAP action on the recorder (port 64220). service_type e.g. urn:schemas-s-bras-org:service:X_PvrControl:1, control_path e.g. /X_PvrControl, action e.g. X_GetSetupInfo, inner is raw inner XML.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "service_type": {"type": "string"},
+                "control_path": {"type": "string"},
+                "action": {"type": "string"},
+                "inner": {"type": "string"},
+            },
+            "required": ["service_type", "control_path", "action"],
+        },
+    },
 ]
 
 
@@ -266,22 +280,22 @@ def fetch_page(url, max_chars):
 XSRS_TYPE = "urn:schemas-xsrs-org:service:X_ScheduledRecording:2"
 
 
-def recorder_soap(action, inner):
+def recorder_soap(action, inner, service_type=None, control_path="/XSRS"):
     if not RECORDER_HOST:
         raise RuntimeError("RECORDER_HOST is not set in .env")
     body = (
         '<?xml version="1.0" encoding="utf-8"?>'
         '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
         's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
-        f'<s:Body><u:{action} xmlns:u="{XSRS_TYPE}">{inner}</u:{action}></s:Body>'
+        f'<s:Body><u:{action} xmlns:u="{service_type or XSRS_TYPE}">{inner}</u:{action}></s:Body>'
         "</s:Envelope>"
     ).encode("utf-8")
     req = urllib.request.Request(
-        f"http://{RECORDER_HOST}:64220/XSRS",
+        f"http://{RECORDER_HOST}:64220{control_path}",
         data=body,
         headers={
             "Content-Type": 'text/xml; charset="utf-8"',
-            "SOAPACTION": f'"{XSRS_TYPE}#{action}"',
+            "SOAPACTION": f'"{service_type or XSRS_TYPE}#{action}"',
             "X-AV-Client-Info": 'av=5.0; mn="web-mcp (JS55)";',
         },
     )
@@ -480,7 +494,7 @@ def handle_rpc(msg):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "web-mcp", "version": "1.5.0"},
+                "serverInfo": {"name": "web-mcp", "version": "1.6.0"},
             },
         )
     if method == "ping":
@@ -509,6 +523,13 @@ def handle_rpc(msg):
                 out = recorder_soap(
                     "X_DeleteRecordSchedule",
                     f"<RecordScheduleID>{xml_escape(args['id'])}</RecordScheduleID>",
+                )
+            elif name == "recorder_soap_call":
+                out = recorder_soap(
+                    args["action"],
+                    args.get("inner") or "",
+                    service_type=args["service_type"],
+                    control_path=args["control_path"],
                 )
             elif name == "amazon_search":
                 url = "https://www.amazon.co.jp/s?k=" + urllib.parse.quote_plus(
