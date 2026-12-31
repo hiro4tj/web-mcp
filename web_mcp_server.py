@@ -37,6 +37,7 @@ import urllib.parse
 import urllib.request
 import zlib
 import struct
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from html import unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -156,6 +157,25 @@ TOOLS = [
                 "broadcasting_type": {"type": "integer", "description": "2=terrestrial, 3=BS, 4=CS"},
             },
             "required": ["keyword", "broadcasting_type"],
+        },
+    },
+    {
+        "name": "recorder_epg_archive",
+        "description": "Fetch EPG (terrestrial/BS/CS) from the recorder and store it in a local SQLite archive (kept ~1 year). Returns counts.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "recorder_epg_list",
+        "description": "List programmes from the EPG archive. Filter by date (YYYY-MM-DD, JST), broadcasting_type, station substring, or keyword. Returns up to limit programmes ordered by start.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string"},
+                "broadcasting_type": {"type": "integer"},
+                "station": {"type": "string"},
+                "keyword": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
         },
     },
     {
@@ -319,20 +339,19 @@ def recorder_reserve(args):
 EPG_FILES = {2: "EPG_TRDEPG_FILE.dat", 3: "EPG_BSEPG_FILE.dat", 4: "EPG_CSEPG_FILE.dat"}
 
 
-def recorder_epg_search(args):
+def epg_programs(bt):
+    """Yield all programmes from one EPG file on the recorder."""
     if not RECORDER_HOST:
         raise RuntimeError("RECORDER_HOST is not set in .env")
-    bt = int(args["broadcasting_type"])
     if bt not in EPG_FILES:
         raise RuntimeError("broadcasting_type must be 2, 3 or 4")
     req = urllib.request.Request(
         f"http://{RECORDER_HOST}:60151//{EPG_FILES[bt]}",
         headers={"X-AV-Client-Info": 'av=5.0; mn="web-mcp (JS55)";'},
     )
-    with urllib.request.urlopen(req, timeout=30) as r:
-        raw = bytes(b ^ 0x9D for b in r.read(8 * 1024 * 1024))
-    keyword = str(args["keyword"])
-    results = []
+    with urllib.request.urlopen(req, timeout=60) as r:
+        raw = bytes(b ^ 0x9D for b in r.read(32 * 1024 * 1024))
+    jst = timezone(timedelta(hours=9))
     while raw:
         d = zlib.decompressobj()
         try:
@@ -358,18 +377,90 @@ def recorder_epg_search(args):
                 title_len = struct.unpack(">H", buf[epos + 44:epos + 46])[0]
                 title = buf[epos + 56:epos + 56 + title_len].decode("utf-8", "replace")
                 title = "".join(c for c in title if not (0xE000 <= ord(c) <= 0xF8FF))
-                if keyword in title:
-                    jst = timezone(timedelta(hours=9))
-                    results.append({
-                        "title": title, "station": station,
-                        "service_id": service_id, "event_id": event_id,
-                        "broadcasting_type": bt,
-                        "start": datetime.fromtimestamp(start - 32400, jst).isoformat(),
-                        "duration": end - start,
-                    })
+                yield {
+                    "title": title, "station": station,
+                    "service_id": service_id, "event_id": event_id,
+                    "broadcasting_type": bt,
+                    "start": datetime.fromtimestamp(start - 32400, jst).isoformat(),
+                    "duration": end - start,
+                }
                 epos += event_len
             pos += block_len if block_len > 0 else len(buf)
+
+
+def recorder_epg_search(args):
+    keyword = str(args["keyword"])
+    results = [p for p in epg_programs(int(args["broadcasting_type"]))
+               if keyword in p["title"]]
     return {"count": len(results), "programs": results[:50]}
+
+
+EPG_DB = os.environ.get(
+    "EPG_DB",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "epg.db"),
+)
+
+
+def epg_db():
+    con = sqlite3.connect(EPG_DB)
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS programs ("
+        "broadcasting_type INTEGER, service_id INTEGER, event_id INTEGER,"
+        "station TEXT, title TEXT, start TEXT, duration INTEGER,"
+        "PRIMARY KEY (broadcasting_type, service_id, start, event_id))"
+    )
+    con.execute("CREATE INDEX IF NOT EXISTS idx_start ON programs(start)")
+    return con
+
+
+def recorder_epg_archive():
+    con = epg_db()
+    counts = {}
+    for bt in (2, 3, 4):
+        rows = [(p["broadcasting_type"], p["service_id"], p["event_id"],
+                 p["station"], p["title"], p["start"], p["duration"])
+                for p in epg_programs(bt)]
+        con.executemany(
+            "INSERT OR REPLACE INTO programs VALUES (?,?,?,?,?,?,?)", rows)
+        counts[str(bt)] = len(rows)
+    cutoff = (datetime.now(timezone(timedelta(hours=9)))
+              - timedelta(days=400)).isoformat()
+    con.execute("DELETE FROM programs WHERE start < ?", (cutoff,))
+    con.commit()
+    total = con.execute("SELECT COUNT(*) FROM programs").fetchone()[0]
+    span = con.execute(
+        "SELECT MIN(start), MAX(start) FROM programs").fetchone()
+    con.close()
+    return {"fetched": counts, "archived_total": total,
+            "from": span[0], "to": span[1]}
+
+
+def recorder_epg_list(args):
+    con = epg_db()
+    where, params = [], []
+    if args.get("date"):
+        where.append("start LIKE ?")
+        params.append(str(args["date"]) + "%")
+    if args.get("broadcasting_type"):
+        where.append("broadcasting_type = ?")
+        params.append(int(args["broadcasting_type"]))
+    if args.get("station"):
+        where.append("station LIKE ?")
+        params.append("%" + str(args["station"]) + "%")
+    if args.get("keyword"):
+        where.append("title LIKE ?")
+        params.append("%" + str(args["keyword"]) + "%")
+    limit = min(int(args.get("limit") or 200), 1000)
+    sql = ("SELECT broadcasting_type, service_id, event_id, station, title,"
+           " start, duration FROM programs")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY start, station LIMIT ?"
+    rows = con.execute(sql, params + [limit]).fetchall()
+    con.close()
+    keys = ("broadcasting_type", "service_id", "event_id", "station",
+            "title", "start", "duration")
+    return {"count": len(rows), "programs": [dict(zip(keys, r)) for r in rows]}
 
 
 def rpc_result(mid, result):
@@ -389,7 +480,7 @@ def handle_rpc(msg):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "web-mcp", "version": "1.4.1"},
+                "serverInfo": {"name": "web-mcp", "version": "1.5.0"},
             },
         )
     if method == "ping":
@@ -410,6 +501,10 @@ def handle_rpc(msg):
                 out = recorder_reserve(args)
             elif name == "recorder_epg_search":
                 out = recorder_epg_search(args)
+            elif name == "recorder_epg_archive":
+                out = recorder_epg_archive()
+            elif name == "recorder_epg_list":
+                out = recorder_epg_list(args)
             elif name == "recorder_delete":
                 out = recorder_soap(
                     "X_DeleteRecordSchedule",
