@@ -504,7 +504,7 @@ def recorder_epg_list(args):
     return {"count": len(rows), "programs": [dict(zip(keys, r)) for r in rows]}
 
 
-# ---- Web UI / JSON API (v1.9.0) ----
+# ---- Web UI / JSON API (v1.9.0〜, UI仕様 v1.9.1) ----
 QUALITY_MODES = {100:"DR",210:"XR",220:"XSR",230:"SR",240:"LSR",250:"LR",260:"ER",270:"EER"}
 
 def _soap_result_text(resp):
@@ -570,19 +570,34 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>録画予約</title>
 <style>
+html{scrollbar-width:none}
+::-webkit-scrollbar{display:none;width:0;height:0}
 body{font-family:-apple-system,sans-serif;margin:0;background:#f2f2f7;color:#111}
-header{position:sticky;top:0;background:#fff;padding:10px 14px;border-bottom:1px solid #ddd;z-index:10}
-h1{font-size:18px;margin:0 0 6px}.tabs button{margin-right:6px;padding:6px 14px;border-radius:16px;border:1px solid #ccc;background:#fff}
+body.noselect{user-select:none;-webkit-user-select:none}
+header{position:sticky;top:0;background:#fff;padding:10px 14px 8px;border-bottom:1px solid #ddd;z-index:10}
+h1{font-size:18px;margin:0 0 2px}
+.tabs{margin-top:6px}
+.tabs button{margin-right:6px;padding:6px 14px;border-radius:16px;border:1px solid #ccc;background:#fff;font-size:15px}
 .tabs button.on{background:#0a84ff;color:#fff;border-color:#0a84ff}
+.controls{margin-top:8px}
 main{padding:10px;max-width:800px;margin:auto}
-.card{background:#fff;border-radius:10px;padding:10px 12px;margin:8px 0}
+.card{background:#fff;border-radius:10px;padding:10px 12px;margin:8px 0;max-height:300px;overflow:hidden;
+  transition:opacity .3s ease,max-height .35s ease,padding .35s ease,margin .35s ease}
+.card.leaving{opacity:0;max-height:0;padding-top:0;padding-bottom:0;margin-top:0;margin-bottom:0}
+@media (prefers-reduced-motion:reduce){.card{transition:none}}
 .meta{color:#666;font-size:13px}.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;color:#fff;background:#8e8e93}
 .badge.series{background:#34c759}.badge.omakase{background:#ff9500}
 button.act{float:right;color:#ff3b30;border:none;background:none;font-size:15px}
 button.reserve{float:right;color:#0a84ff;border:none;background:none;font-size:15px}
+button.reserve:disabled{color:#34c759}
 input,select{padding:6px;margin:2px;font-size:15px}
 .detail{white-space:pre-wrap;font-size:14px;color:#333;margin-top:8px}
 .err{color:#ff3b30}.media{font-size:13px;color:#666}
+.scrollbar{position:fixed;right:2px;top:0;width:14px;height:100%;z-index:50;touch-action:none}
+.scrollbar .thumb{position:absolute;right:2px;width:4px;border-radius:2px;background:rgba(0,0,0,.35);
+  opacity:0;transition:opacity .3s,width .15s,background .15s}
+.scrollbar.show .thumb{opacity:1}
+.scrollbar.active .thumb{width:9px;background:rgba(0,0,0,.55);opacity:1}
 </style></head><body><div id="root">読み込み中…</div>
 <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
 <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
@@ -590,11 +605,54 @@ input,select{padding:6px;margin:2px;font-size:15px}
 <script>
 if(!window.React){document.getElementById('root').textContent='Reactの読み込みに失敗しました（CDNに接続できません）。';}
 else{
-const {useState,useEffect,useCallback}=React;
+const {useState,useEffect,useCallback,useRef}=React;
 const html=htm.bind(React.createElement);
 const QUALITY=[[100,'DR（高画質）'],[210,'XR'],[220,'XSR'],[230,'SR（標準）'],[240,'LSR'],[250,'LR'],[260,'ER'],[270,'EER（長時間）']];
 const fmt=s=>s?s.replace('T',' ').slice(0,16):'';
+const toTop=smooth=>window.scrollTo({top:0,behavior:smooth?'smooth':'auto'});
 async function api(path,opts){const r=await fetch(path,opts);const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);return d;}
+function Scrollbar(){
+  const [thumb,setThumb]=useState({top:0,height:0,show:false,active:false});
+  const hideTimer=useRef(null);const drag=useRef(null);
+  const update=useCallback(show=>{
+    const doc=document.documentElement;
+    const vh=window.innerHeight,sh=doc.scrollHeight;
+    if(sh<=vh){setThumb(t=>({...t,height:0,show:false}));return;}
+    const h=Math.max(36,vh*vh/sh);
+    const top=(window.scrollY/(sh-vh))*(vh-h);
+    setThumb(t=>({...t,top,height:h,show:show||t.active}));
+    if(show){clearTimeout(hideTimer.current);
+      hideTimer.current=setTimeout(()=>setThumb(t=>t.active?t:{...t,show:false}),900);}
+  },[]);
+  useEffect(()=>{
+    const onScroll=()=>update(true);const onResize=()=>update(false);
+    window.addEventListener('scroll',onScroll,{passive:true});
+    window.addEventListener('resize',onResize);update(false);
+    return ()=>{window.removeEventListener('scroll',onScroll);window.removeEventListener('resize',onResize);};
+  },[update]);
+  const onDown=e=>{
+    const doc=document.documentElement,vh=window.innerHeight,sh=doc.scrollHeight;
+    if(sh<=vh)return;
+    e.preventDefault();
+    const h=Math.max(36,vh*vh/sh);
+    drag.current={startY:e.clientY,startScroll:window.scrollY,ratio:(sh-vh)/(vh-h)};
+    document.body.classList.add('noselect');
+    setThumb(t=>({...t,active:true,show:true}));
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const onMove=e=>{
+    if(!drag.current)return;
+    window.scrollTo(0,drag.current.startScroll+(e.clientY-drag.current.startY)*drag.current.ratio);
+  };
+  const onUp=()=>{
+    drag.current=null;document.body.classList.remove('noselect');
+    setThumb(t=>({...t,active:false}));update(true);
+  };
+  if(!thumb.height)return null;
+  return html`<div class=${'scrollbar'+(thumb.show?' show':'')+(thumb.active?' active':'')}
+    onPointerDown=${onDown} onPointerMove=${onMove} onPointerUp=${onUp} onPointerCancel=${onUp}>
+    <div class="thumb" style=${{top:thumb.top+'px',height:thumb.height+'px'}}></div></div>`;
+}
 function App(){
   const [tab,setTab]=useState('res');
   const [res,setRes]=useState([]);const [media,setMedia]=useState(null);
@@ -603,6 +661,8 @@ function App(){
   const [bt,setBt]=useState(2);const [kw,setKw]=useState('');
   const [open,setOpen]=useState(null);const [quality,setQuality]=useState(240);
   const [cond,setCond]=useState('S001');
+  const [leaving,setLeaving]=useState(()=>new Set());
+  const [done,setDone]=useState(()=>new Set());
   const loadRes=useCallback(async()=>{try{setErr('');const d=await api('/api/reservations');setRes(d.reservations);}catch(e){setErr(String(e.message||e));}},[]);
   const loadMedia=useCallback(async()=>{try{setMedia(await api('/api/media'));}catch(e){}},[]);
   const loadEpg=useCallback(async()=>{
@@ -612,54 +672,65 @@ function App(){
   },[date,bt,kw]);
   useEffect(()=>{loadRes();loadMedia();},[loadRes,loadMedia]);
   useEffect(()=>{if(tab==='epg')loadEpg();},[tab,loadEpg]);
+  const switchTab=next=>{
+    if(next===tab){toTop(true);return;}
+    setTab(next);
+    requestAnimationFrame(()=>toTop(false));
+  };
+  const headerTap=e=>{
+    if(e.target.closest('button,input,select'))return;
+    toTop(true);
+  };
   const del=async(r)=>{if(!confirm('削除しますか？\n'+r.title))return;
-    try{await api('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:r.id})});loadRes();}
+    try{await api('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:r.id})});
+      setLeaving(prev=>new Set(prev).add(r.id));
+      setTimeout(()=>{setRes(prev=>prev.filter(x=>x.id!==r.id));
+        setLeaving(prev=>{const n=new Set(prev);n.delete(r.id);return n;});},380);}
     catch(e){setErr(String(e.message||e));}};
-  const reserve=async(p)=>{
+  const reserve=async(p,i)=>{
     try{await api('/api/reserve',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({title:p.title,start:p.start,duration:p.duration,service_id:p.service_id,
         broadcasting_type:p.broadcasting_type,event_id:p.event_id,quality:Number(quality),condition:cond})});
-      alert('予約しました');loadRes();}
+      setDone(prev=>new Set(prev).add(i));loadRes();}
     catch(e){setErr(String(e.message||e));}};
   return html`<div>
-    <header><h1>録画予約</h1>
+    <header onClick=${headerTap}><h1>録画予約</h1>
       ${media?html`<div class="media">HDD残り 約${Math.round(media.remain/1000)}GB / ${Math.round(media.total/1000)}GB</div>`:null}
       <div class="tabs">
-        <button class=${tab==='res'?'on':''} onClick=${()=>{setTab('res');loadRes();}}>予約一覧</button>
-        <button class=${tab==='epg'?'on':''} onClick=${()=>setTab('epg')}>番組表</button>
-      </div></header>
+        <button class=${tab==='res'?'on':''} onClick=${()=>switchTab('res')}>予約一覧</button>
+        <button class=${tab==='epg'?'on':''} onClick=${()=>switchTab('epg')}>番組表</button>
+      </div>
+      ${tab==='epg'?html`<div class="controls">
+          <input type="date" value=${date} onChange=${e=>setDate(e.target.value)}/>
+          <select value=${bt} onChange=${e=>setBt(Number(e.target.value))}>
+            <option value="2">地上波</option><option value="3">BS</option><option value="4">CS</option></select>
+          <input placeholder="キーワード" value=${kw} onChange=${e=>setKw(e.target.value)}/>
+          <button onClick=${loadEpg}>検索</button>
+          <select value=${cond} onChange=${e=>setCond(e.target.value)}>
+            <option value="S001">シリーズ予約</option><option value="1">単発予約</option></select>
+          <select value=${quality} onChange=${e=>setQuality(e.target.value)}>
+            ${QUALITY.map(([v,n])=>html`<option value=${v} key=${v}>${n}</option>`)}
+          </select>
+        </div>`:null}
+    </header>
     <main>
       ${err?html`<p class="err">${err}</p>`:null}
-      ${tab==='res'?html`<div>${res.map(r=>html`<div class="card" key=${r.id}>
+      ${tab==='res'?html`<div>${res.map(r=>html`<div class=${'card'+(leaving.has(r.id)?' leaving':'')} key=${r.id}>
           <button class="act" onClick=${()=>del(r)}>削除</button>
           <span class=${'badge '+r.kind}>${r.kind==='series'?'シリーズ予約済み':r.kind==='omakase'?'おまかせ':'単発予約'}</span>
           <div>${r.title}</div>
           <div class="meta">${fmt(r.start)} ・ ${r.quality_name}</div></div>`)}
         ${res.length===0?html`<p>予約はありません</p>`:null}</div>`
       :html`<div>
-        <div>
-          <input type="date" value=${date} onChange=${e=>setDate(e.target.value)}/>
-          <select value=${bt} onChange=${e=>setBt(Number(e.target.value))}>
-            <option value="2">地上波</option><option value="3">BS</option><option value="4">CS</option></select>
-          <input placeholder="キーワード" value=${kw} onChange=${e=>setKw(e.target.value)}/>
-          <button onClick=${loadEpg}>検索</button>
-        </div>
-        <div>
-          <select value=${cond} onChange=${e=>setCond(e.target.value)}>
-            <option value="S001">シリーズ予約</option><option value="1">単発予約</option></select>
-          <select value=${quality} onChange=${e=>setQuality(e.target.value)}>
-            ${QUALITY.map(([v,n])=>html`<option value=${v} key=${v}>${n}</option>`)}
-          </select>
-        </div>
         ${epg.map((p,i)=>html`<div class="card" key=${i}>
-          <button class="reserve" onClick=${()=>reserve(p)}>● 予約する</button>
+          <button class="reserve" disabled=${done.has(i)} onClick=${()=>reserve(p,i)}>${done.has(i)?'予約済み':'● 予約する'}</button>
           <div onClick=${()=>setOpen(open===i?null:i)} style=${{cursor:'pointer'}}>${p.title}</div>
           <div class="meta">${fmt(p.start)} ・ ${p.station}</div>
           ${open===i?html`<div class="detail">${p.description||''}${p.extended?'\n\n'+p.extended:''}${!p.description&&!p.extended?'詳細はまだ取得していません':''}</div>`:null}
         </div>`)}
         ${epg.length===0?html`<p>番組がありません</p>`:null}
       </div>`}
-    </main></div>`;
+    </main><${Scrollbar}/></div>`;
 }
 ReactDOM.createRoot(document.getElementById('root')).render(html`<${App}/>`);
 }
@@ -684,7 +755,7 @@ def handle_rpc(msg):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "web-mcp", "version": "1.9.0"},
+                "serverInfo": {"name": "web-mcp", "version": "1.9.1"},
             },
         )
     if method == "ping":
