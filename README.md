@@ -109,3 +109,18 @@ Video & TV SideView終了後の代替として作りました。
 - 再開する： `sudo systemctl start web-mcp`
 - サービスのログを見る： `journalctl -u web-mcp -f`
 - 状態を見る： `systemctl status web-mcp`
+
+## Web UI（v1.9.0〜）
+
+同じサーバーで、ブラウザ用の録画予約画面も配信します。
+Tailscale内の機器から `http://<JS55のTailscale IP>:8765/` を開いてください。
+
+- 予約一覧（削除）、番組表（日付・地上波/BS/CS・キーワード検索、
+  タイトルをタップで番組詳細、予約ボタン）、HDD残量表示
+- 予約の既定はシリーズ予約・LSR。画質（DR〜EER）と単発/シリーズは画面で選べます
+- フロントエンドはReact（CDN読み込み、ビルド不要）。画面を開く機器が
+  インターネットに接続できる必要があります
+- JSON API: `GET /api/reservations`, `GET /api/epg`, `GET /api/media`,
+  `POST /api/reserve`, `POST /api/delete`
+- 認証はありません。待ち受けはTailscaleアドレスのみなので、
+  tailnetの外からは届きません

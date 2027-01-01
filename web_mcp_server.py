@@ -504,6 +504,169 @@ def recorder_epg_list(args):
     return {"count": len(rows), "programs": [dict(zip(keys, r)) for r in rows]}
 
 
+# ---- Web UI / JSON API (v1.9.0) ----
+QUALITY_MODES = {100:"DR",210:"XR",220:"XSR",230:"SR",240:"LSR",250:"LR",260:"ER",270:"EER"}
+
+def _soap_result_text(resp):
+    m = re.search(r"<Result>(.*?)</Result>", resp.get("text",""), re.S)
+    return unescape(m.group(1)) if m else ""
+
+def parse_reservations(resp):
+    xml = _soap_result_text(resp)
+    out=[]
+    for id_, body in re.findall(r'<item id="([^"]+)">(.*?)</item>', xml, re.S):
+        f=dict(re.findall(r'<(\w+)(?:\s[^>]*)?>([^<]*)</\1>', body))
+        ch=re.search(r'scheduledChannelID[^>]*broadcastingType="(\d+)"', body)
+        q=int(f.get("desiredQualityMode") or 0)
+        out.append({
+            "id":id_,"title":f.get("title",""),
+            "start":f.get("scheduledStartDateTime",""),
+            "duration":int(f.get("scheduledDuration") or 0),
+            "condition":f.get("scheduledConditionID",""),
+            "kind":"series" if f.get("scheduledConditionID")=="S001" else ("omakase" if f.get("reservationCreatorID")=="1100" else "single"),
+            "channel_id":f.get("scheduledChannelID",""),
+            "broadcasting_type":int(ch.group(1)) if ch else None,
+            "quality":q,"quality_name":QUALITY_MODES.get(q,str(q)),
+            "creator":f.get("reservationCreatorID",""),
+            "conflict":f.get("conflictID","0"),
+        })
+    return out
+
+def parse_media(resp):
+    xml=_soap_result_text(resp)
+    f=dict(re.findall(r'<(\w+)>([^<]*)</\1>', xml))
+    def num(k):
+        try: return int(f.get(k) or 0)
+        except ValueError: return 0
+    return {"remain":num("remain"),"total":num("total"),
+            "recordable_remain":num("recordableRemain"),"mount":f.get("mount","")}
+
+def api_reservations():
+    return {"reservations": parse_reservations(recorder_list())}
+
+def api_media():
+    resp=recorder_soap("X_GetMediaInfo","<recordDestinationID>HDD</recordDestinationID>",PVR_TYPE,"/X_PvrControl")
+    return parse_media(resp)
+
+def api_epg(params):
+    args={}
+    for k in ("date","station","keyword"):
+        if params.get(k): args[k]=params[k][0]
+    if params.get("broadcasting_type"): args["broadcasting_type"]=int(params["broadcasting_type"][0])
+    args["limit"]=int(params.get("limit",["500"])[0])
+    return recorder_epg_list(args)
+
+def api_reserve(args):
+    args.setdefault("quality",240); args.setdefault("condition","S001")
+    resp=recorder_reserve(args)
+    return {"ok":resp.get("status")==200,"status":resp.get("status")}
+
+def api_delete(args):
+    resp=recorder_soap("X_DeleteRecordSchedule",f"<RecordScheduleID>{xml_escape(args['id'])}</RecordScheduleID>")
+    return {"ok":resp.get("status")==200,"status":resp.get("status")}
+
+WEB_UI_HTML = r"""<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>録画予約</title>
+<style>
+body{font-family:-apple-system,sans-serif;margin:0;background:#f2f2f7;color:#111}
+header{position:sticky;top:0;background:#fff;padding:10px 14px;border-bottom:1px solid #ddd;z-index:10}
+h1{font-size:18px;margin:0 0 6px}.tabs button{margin-right:6px;padding:6px 14px;border-radius:16px;border:1px solid #ccc;background:#fff}
+.tabs button.on{background:#0a84ff;color:#fff;border-color:#0a84ff}
+main{padding:10px;max-width:800px;margin:auto}
+.card{background:#fff;border-radius:10px;padding:10px 12px;margin:8px 0}
+.meta{color:#666;font-size:13px}.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;color:#fff;background:#8e8e93}
+.badge.series{background:#34c759}.badge.omakase{background:#ff9500}
+button.act{float:right;color:#ff3b30;border:none;background:none;font-size:15px}
+button.reserve{float:right;color:#0a84ff;border:none;background:none;font-size:15px}
+input,select{padding:6px;margin:2px;font-size:15px}
+.detail{white-space:pre-wrap;font-size:14px;color:#333;margin-top:8px}
+.err{color:#ff3b30}.media{font-size:13px;color:#666}
+</style></head><body><div id="root">読み込み中…</div>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/htm@3/dist/htm.umd.js"></script>
+<script>
+if(!window.React){document.getElementById('root').textContent='Reactの読み込みに失敗しました（CDNに接続できません）。';}
+else{
+const {useState,useEffect,useCallback}=React;
+const html=htm.bind(React.createElement);
+const QUALITY=[[100,'DR（高画質）'],[210,'XR'],[220,'XSR'],[230,'SR（標準）'],[240,'LSR'],[250,'LR'],[260,'ER'],[270,'EER（長時間）']];
+const fmt=s=>s?s.replace('T',' ').slice(0,16):'';
+async function api(path,opts){const r=await fetch(path,opts);const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);return d;}
+function App(){
+  const [tab,setTab]=useState('res');
+  const [res,setRes]=useState([]);const [media,setMedia]=useState(null);
+  const [epg,setEpg]=useState([]);const [err,setErr]=useState('');
+  const [date,setDate]=useState(new Date().toLocaleDateString('sv-SE'));
+  const [bt,setBt]=useState(2);const [kw,setKw]=useState('');
+  const [open,setOpen]=useState(null);const [quality,setQuality]=useState(240);
+  const [cond,setCond]=useState('S001');
+  const loadRes=useCallback(async()=>{try{setErr('');const d=await api('/api/reservations');setRes(d.reservations);}catch(e){setErr(String(e.message||e));}},[]);
+  const loadMedia=useCallback(async()=>{try{setMedia(await api('/api/media'));}catch(e){}},[]);
+  const loadEpg=useCallback(async()=>{
+    try{setErr('');const q=new URLSearchParams({date,broadcasting_type:bt,limit:500});
+      if(kw)q.set('keyword',kw);
+      const d=await api('/api/epg?'+q);setEpg(d.programs);}catch(e){setErr(String(e.message||e));}
+  },[date,bt,kw]);
+  useEffect(()=>{loadRes();loadMedia();},[loadRes,loadMedia]);
+  useEffect(()=>{if(tab==='epg')loadEpg();},[tab,loadEpg]);
+  const del=async(r)=>{if(!confirm('削除しますか？\n'+r.title))return;
+    try{await api('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:r.id})});loadRes();}
+    catch(e){setErr(String(e.message||e));}};
+  const reserve=async(p)=>{
+    try{await api('/api/reserve',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({title:p.title,start:p.start,duration:p.duration,service_id:p.service_id,
+        broadcasting_type:p.broadcasting_type,event_id:p.event_id,quality:Number(quality),condition:cond})});
+      alert('予約しました');loadRes();}
+    catch(e){setErr(String(e.message||e));}};
+  return html`<div>
+    <header><h1>録画予約</h1>
+      ${media?html`<div class="media">HDD残り 約${Math.round(media.remain/1000)}GB / ${Math.round(media.total/1000)}GB</div>`:null}
+      <div class="tabs">
+        <button class=${tab==='res'?'on':''} onClick=${()=>{setTab('res');loadRes();}}>予約一覧</button>
+        <button class=${tab==='epg'?'on':''} onClick=${()=>setTab('epg')}>番組表</button>
+      </div></header>
+    <main>
+      ${err?html`<p class="err">${err}</p>`:null}
+      ${tab==='res'?html`<div>${res.map(r=>html`<div class="card" key=${r.id}>
+          <button class="act" onClick=${()=>del(r)}>削除</button>
+          <span class=${'badge '+r.kind}>${r.kind==='series'?'シリーズ予約済み':r.kind==='omakase'?'おまかせ':'単発予約'}</span>
+          <div>${r.title}</div>
+          <div class="meta">${fmt(r.start)} ・ ${r.quality_name}</div></div>`)}
+        ${res.length===0?html`<p>予約はありません</p>`:null}</div>`
+      :html`<div>
+        <div>
+          <input type="date" value=${date} onChange=${e=>setDate(e.target.value)}/>
+          <select value=${bt} onChange=${e=>setBt(Number(e.target.value))}>
+            <option value="2">地上波</option><option value="3">BS</option><option value="4">CS</option></select>
+          <input placeholder="キーワード" value=${kw} onChange=${e=>setKw(e.target.value)}/>
+          <button onClick=${loadEpg}>検索</button>
+        </div>
+        <div>
+          <select value=${cond} onChange=${e=>setCond(e.target.value)}>
+            <option value="S001">シリーズ予約</option><option value="1">単発予約</option></select>
+          <select value=${quality} onChange=${e=>setQuality(e.target.value)}>
+            ${QUALITY.map(([v,n])=>html`<option value=${v} key=${v}>${n}</option>`)}
+          </select>
+        </div>
+        ${epg.map((p,i)=>html`<div class="card" key=${i}>
+          <button class="reserve" onClick=${()=>reserve(p)}>● 予約する</button>
+          <div onClick=${()=>setOpen(open===i?null:i)} style=${{cursor:'pointer'}}>${p.title}</div>
+          <div class="meta">${fmt(p.start)} ・ ${p.station}</div>
+          ${open===i?html`<div class="detail">${p.description||''}${p.extended?'\n\n'+p.extended:''}${!p.description&&!p.extended?'詳細はまだ取得していません':''}</div>`:null}
+        </div>`)}
+        ${epg.length===0?html`<p>番組がありません</p>`:null}
+      </div>`}
+    </main></div>`;
+}
+ReactDOM.createRoot(document.getElementById('root')).render(html`<${App}/>`);
+}
+</script></body></html>
+"""
+
+
 def rpc_result(mid, result):
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
@@ -521,7 +684,7 @@ def handle_rpc(msg):
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "web-mcp", "version": "1.8.0"},
+                "serverInfo": {"name": "web-mcp", "version": "1.9.0"},
             },
         )
     if method == "ping":
@@ -611,23 +774,52 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_html(self, code, text):
+        body = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        status = 200 if self.path == "/health" else 404
-        audit(
-            {
-                "client": self.client_address[0],
-                "http": "GET",
-                "path": self.path,
-                "status": status,
-            }
-        )
-        if self.path == "/health":
-            self._send_json(200, {"ok": True, "server": "web-mcp"})
-        else:
-            self._send_json(404, {"error": "not found"})
+        parsed = urllib.parse.urlparse(self.path)
+        path, params = parsed.path, urllib.parse.parse_qs(parsed.query)
+        status = 200
+        try:
+            if path == "/health":
+                self._send_json(200, {"ok": True, "server": "web-mcp"})
+            elif path in ("/", "/index.html"):
+                self._send_html(200, WEB_UI_HTML)
+            elif path == "/api/reservations":
+                self._send_json(200, api_reservations())
+            elif path == "/api/media":
+                self._send_json(200, api_media())
+            elif path == "/api/epg":
+                self._send_json(200, api_epg(params))
+            else:
+                status = 404
+                self._send_json(404, {"error": "not found"})
+        except Exception as e:
+            status = 500
+            self._send_json(500, {"error": str(e)})
+        audit({"client": self.client_address[0], "http": "GET",
+               "path": path, "status": status})
 
     def do_POST(self):
         client = self.client_address[0]
+        if self.path in ("/api/reserve", "/api/delete"):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                args = json.loads(self.rfile.read(length).decode("utf-8"))
+                out = api_reserve(args) if self.path == "/api/reserve" else api_delete(args)
+                audit({"client": client, "http": "POST", "path": self.path, "status": 200})
+                self._send_json(200, out)
+            except Exception as e:
+                audit({"client": client, "http": "POST", "path": self.path,
+                       "status": 500, "error": str(e)})
+                self._send_json(500, {"error": str(e)})
+            return
         if self.path != "/mcp":
             audit({"client": client, "http": "POST", "path": self.path, "status": 404})
             self._send_json(404, {"error": "not found"})
